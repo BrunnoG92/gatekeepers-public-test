@@ -1,0 +1,161 @@
+name: Gatekeepers
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  checks: write
+  pull-requests: write
+
+concurrency:
+  group: gatekeepers-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  gatekeepers:
+    if: github.event.pull_request.draft == false
+    runs-on: [self-hosted, gatekeepers]
+    timeout-minutes: 45
+    steps:
+      - name: Guard de escopo
+        run: |
+          if [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]; then
+            echo "PR de fork não é suportado: o check não será criado e o merge fica bloqueado."
+            exit 1
+          fi
+
+      - name: Check inicial
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          python3 /opt/gatekeepers-ci/runner/publish.py \
+            --phase init --sha "$HEAD_SHA" --pr "$PR_NUMBER"
+
+      - name: Checkout do head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: checkout
+
+      - name: Preparar repositório e base
+        id: prepare
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          GITHUB_RUN_TOKEN: ${{ github.run_id }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          RUN_ID="${GITHUB_RUN_TOKEN}-${{ github.run_attempt }}"
+          OUT_DIR="/work/out/${RUN_ID}"
+          mkdir -p "$OUT_DIR" /work/home /work/repo
+          rsync -a --delete "$GITHUB_WORKSPACE/checkout/" /work/repo/
+          git -C /work/repo -c http.extraheader="Authorization: Bearer ${GITHUB_TOKEN}" \
+            fetch origin "$BASE_REF" --depth=1
+          BASE="$(git -C /work/repo merge-base FETCH_HEAD "$HEAD_SHA")"
+          chmod -R a-w /work/repo
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "out_dir=$OUT_DIR" >> "$GITHUB_OUTPUT"
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+
+      - name: Coletar ADRs da base
+        env:
+          OUT_DIR: ${{ steps.prepare.outputs.out_dir }}
+        run: |
+          python3 /opt/gatekeepers-ci/runner/collect_adrs.py \
+            --repo /work/repo --base FETCH_HEAD \
+            --path docs/adr --out "$OUT_DIR/adrs.json" || true
+
+      - name: Gate determinístico
+        env:
+          PACKAGE_PATH: /opt/gatekeepers
+          REPO_PATH: /work/repo
+          DIFF_BASE: ${{ steps.prepare.outputs.base }}
+          SEMENTE: ${{ github.run_id }}
+          OUT_DIR: ${{ steps.prepare.outputs.out_dir }}
+          RUN_ID: ${{ steps.prepare.outputs.run_id }}
+        run: |
+          if /opt/gatekeepers-ci/bin/gate > "$OUT_DIR/dispatch.json"; then
+            echo "GATE_OK=1" >> "$GITHUB_ENV"
+          else
+            echo "GATE_OK=0" >> "$GITHUB_ENV"
+          fi
+
+      - name: Executar agente
+        if: env.GATE_OK == '1'
+        env:
+          OUT_DIR: ${{ steps.prepare.outputs.out_dir }}
+          RUN_ID: ${{ steps.prepare.outputs.run_id }}
+          BASE: ${{ steps.prepare.outputs.base }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SEMENTE: ${{ github.run_id }}
+        run: |
+          cat > "$OUT_DIR/run.env" <<EOF
+          REPO_PATH=/work/repo
+          DIFF_BASE=$BASE
+          HEAD_SHA=$HEAD_SHA
+          DISPATCH_PATH=$OUT_DIR/dispatch.json
+          OUT_DIR=$OUT_DIR
+          HOME_DIR=/work/home
+          SEMENTE=$SEMENTE
+          ESCOPO=
+          EOF
+          sudo systemctl start "gatekeepers-run@${RUN_ID}.service"
+
+      - name: Verificar relatório
+        if: env.GATE_OK == '1'
+        continue-on-error: true
+        env:
+          PACKAGE_PATH: /opt/gatekeepers
+          REPO_PATH: /work/repo
+          DIFF_BASE: ${{ steps.prepare.outputs.base }}
+          OUT_DIR: ${{ steps.prepare.outputs.out_dir }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          PACKAGE_COMMIT="$(cat /opt/gatekeepers-ci/runtime/PACKAGE_COMMIT)"
+          python3 /opt/gatekeepers-ci/runner/verify_report.py \
+            --report "$OUT_DIR/report.raw.json" \
+            --dispatch "$OUT_DIR/dispatch.json" \
+            --out "$OUT_DIR/final.json" \
+            --commit-sha "$HEAD_SHA" \
+            --repository "$GITHUB_REPOSITORY" \
+            --pull-request "$PR_NUMBER" \
+            --package-commit "$PACKAGE_COMMIT" \
+            --repo "$REPO_PATH" \
+            --base "$DIFF_BASE" \
+            --adrs "$OUT_DIR/adrs.json"
+
+      - name: Publicar resultado
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          OUT_DIR: ${{ steps.prepare.outputs.out_dir }}
+        run: |
+          if [ -n "$OUT_DIR" ] && [ -f "$OUT_DIR/final.json" ]; then
+            python3 /opt/gatekeepers-ci/runner/publish.py \
+              --phase final --report "$OUT_DIR/final.json" \
+              --sha "$HEAD_SHA" --pr "$PR_NUMBER"
+          else
+            python3 /opt/gatekeepers-ci/runner/publish.py \
+              --phase error \
+              --message "Avaliação não produziu relatório final. Ver logs/artefato da execução." \
+              --sha "$HEAD_SHA" --pr "$PR_NUMBER"
+          fi
+
+      - name: Artefato
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gatekeepers-${{ github.event.pull_request.number }}-${{ github.run_id }}
+          path: ${{ steps.prepare.outputs.out_dir }}
+          if-no-files-found: ignore
+          retention-days: 14
