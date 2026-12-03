@@ -1,1 +1,1 @@
-public static class Mensagens { public const string Salvar = "Nao e possivel salvar o registro."; }
+public static class Mensagens { public const string Salvar = "Não é possível salvar o registro."; }
